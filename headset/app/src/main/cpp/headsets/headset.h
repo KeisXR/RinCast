@@ -21,6 +21,11 @@ struct ControllerProfile {
     bool touchSensors = true;         // a, b, x, y, trigger and thumbstick touch
 };
 
+struct TrackedArm {
+    bool valid = false;
+    Vec3 shoulder, elbow, wrist;  // app space, meters
+};
+
 class Headset {
    public:
     virtual ~Headset() = default;
@@ -62,6 +67,8 @@ class Headset {
     // Starts tracking when needed. False while the body isn't tracked.
     virtual bool LocateBody(XrContext&, XrTime, rc::BodyTrackingPayload&) { return false; }
     virtual void StopBody() {}
+    virtual bool ArmsSupported(const XrContext&) const { return false; }
+    virtual bool LocateArms(XrContext&, XrTime, TrackedArm (&)[2]) { return false; }
     // The Quest can't track the body and fingers on controllers at the same time.
     virtual bool BodyExcludesFingers() const { return false; }
     // A button beside the setting, such as "Calibrate": its label, or nullptr for none.

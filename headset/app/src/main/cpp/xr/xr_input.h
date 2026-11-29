@@ -50,7 +50,9 @@ class XrInput {
     std::string ControllerProfilePath(int hand) const;
     rc::BatteryState ControllerBattery(int hand) const;
     // A tracked hand's joints at `time`, in app space. False if the hand isn't tracked then.
-    bool LocateHandJoints(int hand, XrTime time, rc::Pose joints[rc::kHandJointCount]) const;
+    bool LocateHandJoints(int hand, XrTime time, rc::Pose joints[rc::kHandJointCount], float* scale = nullptr) const;
+    // Runtime-owned hand geometry, copied into caller-provided arrays (two-call size query).
+    bool GetHandMesh(int hand, XrHandTrackingMeshFB& mesh) const;
     // Tracks hands and controllers together. The Quest's runtime fails if body tracking is
     // running at the same time, so stop that first. Retries by itself while `on`.
     void SetSimultaneous(bool on);
@@ -84,6 +86,7 @@ class XrInput {
     // Hand tracking (XR_EXT_hand_tracking + XR_FB_hand_tracking_aim)
     XrHandTrackerEXT m_trackers[2] = {};
     PFN_xrLocateHandJointsEXT m_locateJoints = nullptr;
+    PFN_xrGetHandMeshFB m_getHandMesh = nullptr;
     // Where hand tracking needs a permission granted while the app runs (Android XR), creating the
     // trackers fails until then: tried again once a second.
     PFN_xrCreateHandTrackerEXT m_createTracker = nullptr;

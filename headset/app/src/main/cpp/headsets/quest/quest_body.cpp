@@ -1,4 +1,5 @@
 #include "quest_body.h"
+#include "../headset.h"
 
 #include <cstring>
 
@@ -40,9 +41,14 @@ void QuestBody::Stop() {
     if (m_tracker && m_destroy) m_destroy(m_tracker);
     m_tracker = XR_NULL_HANDLE;
     m_retryFrames = 0;
+    m_time = 0;
+    m_valid = false;
 }
 
-bool QuestBody::Locate(XrContext& xr, XrTime time, rc::BodyTrackingPayload& out) {
+bool QuestBody::LocateJoints(XrContext& xr, XrTime time) {
+    if (m_time == time) return m_valid;
+    m_time = time;
+    m_valid = false;
     if (!m_tracker) {
         // Fails until the permission is granted.
         if (m_retryFrames-- > 0) return false;
@@ -52,7 +58,8 @@ bool QuestBody::Locate(XrContext& xr, XrTime time, rc::BodyTrackingPayload& out)
         m_locate = Proc<PFN_xrLocateBodyJointsFB>(xr.Instance(), "xrLocateBodyJointsFB");
         if (!create || !m_destroy || !m_locate) return false;
         XrBodyTrackerCreateInfoFB ci{XR_TYPE_BODY_TRACKER_CREATE_INFO_FB};
-        ci.bodyJointSet = XR_BODY_JOINT_SET_FULL_BODY_META;
+        m_fullBody = xr.HasExtension(XR_META_BODY_TRACKING_FULL_BODY_EXTENSION_NAME);
+        ci.bodyJointSet = m_fullBody ? XR_BODY_JOINT_SET_FULL_BODY_META : XR_BODY_JOINT_SET_DEFAULT_FB;
         const XrResult r = create(xr.Session(), &ci, &m_tracker);
         if (XR_FAILED(r)) {
             RC_LOGW("Body tracking did not start (%d)", int(r));
@@ -66,18 +73,46 @@ bool QuestBody::Locate(XrContext& xr, XrTime time, rc::BodyTrackingPayload& out)
                 fidelity(m_tracker, XR_BODY_TRACKING_FIDELITY_HIGH_META);
         }
     }
-    XrBodyJointLocationFB joints[XR_FULL_BODY_JOINT_COUNT_META];
     XrBodyJointLocationsFB locations{XR_TYPE_BODY_JOINT_LOCATIONS_FB};
-    locations.jointCount = XR_FULL_BODY_JOINT_COUNT_META;
-    locations.jointLocations = joints;
+    locations.jointCount = m_fullBody ? uint32_t(XR_FULL_BODY_JOINT_COUNT_META) : uint32_t(XR_BODY_JOINT_COUNT_FB);
+    locations.jointLocations = m_joints;
     XrBodyJointsLocateInfoFB info{XR_TYPE_BODY_JOINTS_LOCATE_INFO_FB};
     info.baseSpace = xr.AppSpace();  // the same space as the head and the controllers
     info.time = time;
     if (XR_FAILED(m_locate(m_tracker, &info, &locations)) || !locations.isActive) return false;
+    m_valid = locations.confidence > 0;
+    return m_valid;
+}
+
+bool QuestBody::LocateArms(XrContext& xr, XrTime time, TrackedArm (&out)[2]) {
+    out[0] = out[1] = {};
+    if (!LocateJoints(xr, time)) return false;
+    const XrBodyJointFB ids[2][3] = {
+        {XR_BODY_JOINT_LEFT_ARM_UPPER_FB, XR_BODY_JOINT_LEFT_ARM_LOWER_FB, XR_BODY_JOINT_LEFT_HAND_WRIST_FB},
+        {XR_BODY_JOINT_RIGHT_ARM_UPPER_FB, XR_BODY_JOINT_RIGHT_ARM_LOWER_FB, XR_BODY_JOINT_RIGHT_HAND_WRIST_FB}};
+    for (int side = 0; side < 2; side++) {
+        // Body joints can be inferred even while the body tracker is active. The API's
+        // valid positions are usable; don't require optical tracking of every shoulder.
+        constexpr auto valid = XR_SPACE_LOCATION_POSITION_VALID_BIT;
+        bool ok = true;
+        Vec3 p[3];
+        for (int j = 0; j < 3; j++) {
+            const auto& joint = m_joints[ids[side][j]];
+            ok = ok && (joint.locationFlags & valid) == valid;
+            p[j] = {joint.pose.position.x, joint.pose.position.y, joint.pose.position.z};
+        }
+        out[side] = {ok, p[0], p[1], p[2]};
+    }
+    return out[0].valid || out[1].valid;
+}
+
+bool QuestBody::Locate(XrContext& xr, XrTime time, rc::BodyTrackingPayload& out) {
+    if (!LocateJoints(xr, time)) return false;
     out = {};
     constexpr XrSpaceLocationFlags kValid = XR_SPACE_LOCATION_ORIENTATION_VALID_BIT | XR_SPACE_LOCATION_POSITION_VALID_BIT;
     for (int i = 0; i < rc::kBodyTrackerCount; i++) {
-        const XrBodyJointLocationFB& j = joints[kJoints[i]];
+        if (!m_fullBody && int(kJoints[i]) >= int(XR_BODY_JOINT_COUNT_FB)) continue;
+        const XrBodyJointLocationFB& j = m_joints[kJoints[i]];
         if ((j.locationFlags & kValid) != kValid) continue;
         out.validMask |= uint16_t(1u << i);
         rc::Pose& p = out.poses[i];

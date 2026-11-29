@@ -20,13 +20,25 @@ bool WindowManager::Init(UiRenderer* ui, SceneRenderer* scene) {
     return true;
 }
 
-Window* WindowManager::Create(const std::string& id, WindowKind kind) {
+Window* WindowManager::Create(const std::string& id, WindowKind kind, bool pinByDefault) {
     if (Window* w = Find(id)) return w;
     auto w = std::make_unique<Window>();
     w->id = id;
     w->kind = kind;
+    w->pinnable = kind == WindowKind::Video;
+    w->pinned = pinByDefault;
     m_windows.push_back(std::move(w));
     return m_windows.back().get();
+}
+
+void WindowManager::FollowAnchorMove(const Window& anchor, const Pose& before) {
+    if (!anchor.movementAnchor) return;
+    const Pose delta = anchor.pose * before.Inverse();
+    for (auto& w : m_windows) {
+        if (w.get() == &anchor || w->removed || !w->pinnable || !w->pinned) continue;
+        // Include hidden windows so showing one again doesn't break the group layout.
+        w->pose = delta * w->pose;
+    }
 }
 
 Window* WindowManager::Find(const std::string& id) {
@@ -153,7 +165,8 @@ WindowHit WindowManager::Raycast(const Vec3& origin, const Vec3& dir) {
                 const float u = local.x / w.widthM + 0.5f;
                 HitZone zone = HitZone::None;
                 const float handleHalf = std::min(0.16f, 0.12f / std::max(w.widthM, 0.3f)) + 0.06f;
-                if (w.movable && std::fabs(u - 0.5f) < handleHalf) zone = HitZone::Handle;
+                if (w.pinnable && u >= 0.73f && u <= 0.87f) zone = HitZone::Pin;
+                else if (w.movable && std::fabs(u - 0.5f) < handleHalf) zone = HitZone::Handle;
                 else if (w.resizable && u < 0.1f) zone = HitZone::ResizeLeft;
                 else if (w.resizable && u > 0.9f) zone = HitZone::ResizeRight;
                 if (zone != HitZone::None) {
@@ -184,6 +197,7 @@ void WindowManager::Update(const HandRay hands[2], const Pose& head, float dt, f
         if (!r.valid || !r.triggerDown || !w.visible) {
             m_drag = {};
         } else if (m_drag.zone == HitZone::Handle) {
+            const Pose before = w.pose;
             m_drag.distance = std::clamp(m_drag.distance + r.push * dt * 1.6f, 0.35f, 8.f);
             const Vec3 grab = r.origin + r.dir * m_drag.distance;
             const Quat rolled = Quat::AxisAngle({0, 0, 1}, w.roll);
@@ -191,6 +205,7 @@ void WindowManager::Update(const HandRay hands[2], const Pose& head, float dt, f
             const Vec3 target = grab + facing.Rotate(m_drag.offsetLocal);
             w.pose.position = Damp(w.pose.position, target, 22.f, dt);
             w.pose.orientation = Slerp(w.pose.orientation, FaceTowards(w.pose.position, head.position, &head.orientation) * rolled, Clamp01(dt * 18.f));
+            FollowAnchorMove(w, before);
         } else if (m_drag.zone == HitZone::Tilt) {
             // Like a steering wheel, still facing you: the corner held follows the ray. Within 3
             // degrees of level it snaps level (the keyboard's tilt handle).
@@ -227,6 +242,12 @@ void WindowManager::Update(const HandRay hands[2], const Pose& head, float dt, f
         for (int h = 0; h < 2; h++) {
             const WindowHit& hit = hits[h];
             if (!hit.window || !hands[h].triggerPressed) continue;
+            if (hit.zone == HitZone::Pin && hit.window->pinnable) {
+                hit.window->pinned = !hit.window->pinned;
+                m_hapticPending = true;
+                m_hapticHand = h;
+                break;
+            }
             if (hit.zone == HitZone::Handle || hit.zone == HitZone::ResizeLeft || hit.zone == HitZone::ResizeRight ||
                 hit.zone == HitZone::Tilt) {
                 Window& w = *hit.window;
@@ -323,91 +344,6 @@ void WindowManager::Update(const HandRay hands[2], const Pose& head, float dt, f
     (void)time;
 }
 
-void WindowManager::RenderChrome(Window& w, HitZone hover) {
-    const int cw = 600, ch = 60;
-    if (!w.chromeRt.fbo) w.chromeRt.Create(cw, ch, GL_SRGB8_ALPHA8, false, true);
-    glBindFramebuffer(GL_FRAMEBUFFER, w.chromeRt.fbo);
-    glViewport(0, 0, cw, ch);
-    glClearColor(0, 0, 0, 0);
-    glClear(GL_COLOR_BUFFER_BIT);
-    m_r->Begin(cw, ch);
-    // Fixed physical size for the handle regardless of window width.
-    const float pxPerM = cw / w.widthM;
-    const float handleW = std::min(cw * 0.5f, 0.16f * pxPerM);
-    const bool handleHot = hover == HitZone::Handle;
-    m_r->RectFill({cw / 2.f - handleW / 2, ch / 2.f - 5, handleW, 10}, handleHot ? Color(1, 1, 1, 1) : Color(1, 1, 1, 0.7f), 2);
-    if (w.resizable) {  // always there, so it can be found: faint until pointed at
-        const Color c = hover == HitZone::None ? Color(1, 1, 1, 0.3f) : Color(1, 1, 1, 0.6f);
-        const float s = std::min(48.f, 0.05f * pxPerM);
-        m_r->RectFill({6, 4, s, 8}, hover == HitZone::ResizeLeft ? Color(1, 1, 1, 0.95f) : c, 1);
-        m_r->RectFill({6, 4, 8, s * 0.6f}, hover == HitZone::ResizeLeft ? Color(1, 1, 1, 0.95f) : c, 1);
-        m_r->RectFill({cw - 6 - s, 4, s, 8}, hover == HitZone::ResizeRight ? Color(1, 1, 1, 0.95f) : c, 1);
-        m_r->RectFill({cw - 14.f, 4, 8, s * 0.6f}, hover == HitZone::ResizeRight ? Color(1, 1, 1, 0.95f) : c, 1);
-    }
-    m_r->End();
-    glBindTexture(GL_TEXTURE_2D, w.chromeRt.color.id);
-    glGenerateMipmap(GL_TEXTURE_2D);
-}
-
-void WindowManager::RenderCanvases(float dt, float time) {
-    for (auto& wp : m_windows) {
-        Window& w = *wp;
-        if (w.appear < 0.01f && !w.visible) continue;
-        if (w.canvasLayer) continue;
-        if (w.showChrome) RenderChrome(w, m_chromeHover[w.id]);
-        w.canvasRedrawn = false;
-        if (w.kind != WindowKind::Ui || !w.build) continue;
-        const int rw = int(w.canvasW * w.rtScale), rh = int(w.canvasH * w.rtScale);
-        const bool resized = w.rt.color.width != rw || w.rt.color.height != rh;
-        // Drawn every frame only while it can change from one to the next: pointed at (hover,
-        // clicks, scrolling, typing), a moment after, while something on it animates (needsRedraw
-        // from the last drawing) and while it fades in or out. Otherwise ten times a second, soon
-        // enough for news from the PC. All of them every frame, supersampled and mipmapped, kept
-        // the GPU busy for nothing.
-        const PointerState p = m_pointers.count(w.id) ? m_pointers[w.id] : PointerState{};
-        const auto active = [](const PointerState& s) { return s.hovering || s.down || s.pressed || s.released; };
-        const bool pointed = active(p) || (w.twoHands && (active(w.hands[0]) || active(w.hands[1])));
-        if (pointed) w.lastPointedTime = time;
-        const bool lively = time - w.lastPointedTime < 0.2f || w.appear < 0.995f || !w.visible;
-        w.pendingDt += dt;
-        if (!resized && !w.needsRedraw && !lively && time - w.lastRedrawTime < 0.1f) continue;
-        const float drawDt = std::min(w.pendingDt, 0.25f);
-        w.pendingDt = 0;
-        w.lastRedrawTime = time;
-        w.needsRedraw = false;
-        w.canvasRedrawn = true;
-        if (resized) w.rt.Create(rw, rh, GL_SRGB8_ALPHA8, false, true);
-        glBindFramebuffer(GL_FRAMEBUFFER, w.rt.fbo);
-        glClearColor(0, 0, 0, 0);
-        glViewport(0, 0, rw, rh);
-        glClear(GL_COLOR_BUFFER_BIT);
-        // Widgets work in logical px; the renderer supersamples by rtScale.
-        m_r->Begin(rw, rh, w.rtScale);
-        m_ui->Begin(w.id, p, drawDt, time);
-        w.build(*m_ui, Rect{0, 0, float(w.canvasW), float(w.canvasH)});
-        m_ui->End();
-        w.needsRedraw = m_ui->WantsRedraw();  // a spinner, a highlight still fading
-        m_r->End();
-        glBindTexture(GL_TEXTURE_2D, w.rt.color.id);
-        glGenerateMipmap(GL_TEXTURE_2D);
-    }
-    glBindFramebuffer(GL_FRAMEBUFFER, 0);
-}
-
-void WindowManager::RenderCanvasTo(Window& w, GLuint fbo, int width, int height, float dt, float time) {
-    if (w.kind != WindowKind::Ui || !w.build) return;
-    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
-    glClearColor(0, 0, 0, 0);
-    glViewport(0, 0, width, height);
-    glClear(GL_COLOR_BUFFER_BIT);
-    m_r->Begin(width, height, float(width) / float(w.canvasW));
-    m_ui->Begin(w.id, PointerState{}, dt, time);
-    w.build(*m_ui, Rect{0, 0, float(w.canvasW), float(w.canvasH)});
-    m_ui->End();
-    m_r->End();
-    glBindFramebuffer(GL_FRAMEBUFFER, 0);
-}
-
 void WindowManager::SortForDrawing(const Vec3& head) {
     // Last frame's order first, then any new windows.
     std::vector<Window*> order;
@@ -433,54 +369,6 @@ void WindowManager::SortForDrawing(const Vec3& head) {
     m_order = order;
     m_orderIds.clear();
     for (Window* w : order) m_orderIds.push_back(w->id);
-}
-
-void WindowManager::Draw(SceneRenderer& scene) {
-    for (Window* w : m_order) {
-        const float s = 0.94f + 0.06f * w->appear;
-        PanelDraw p;
-        p.pose = w->pose;
-        p.width = w->widthM * s;
-        p.height = w->HeightM() * s;
-        p.radiusM = w->curveRadius;
-        p.opacity = w->appear;
-        if (w->kind == WindowKind::Ui) {
-            p.texture = w->rt.color.id;
-            p.cornerRadius = 0;  // the canvas draws its own rounded background
-            // Shown by a compositor layer (App::UpdateUiLayers): make room for it.
-            p.holePunch = p.holeFromAlpha = w->layerBacked;
-            scene.Panel(p);
-        } else {
-            p.cornerRadius = 0.012f * w->widthM / 1.2f + 0.004f;
-            if (w->layerBacked && w->appear > 0.98f) {
-                p.holePunch = true;
-                scene.Panel(p);
-            } else if (w->videoReady) {
-                p.source = PanelSource::External;
-                p.texture = w->videoTexture;
-                std::memcpy(p.crop, w->videoCrop, sizeof(p.crop));
-                scene.Panel(p);
-            } else {
-                // Placeholder while the first frame arrives.
-                p.texture = 0;
-                p.brightness = 0;
-                p.source = PanelSource::Texture2D;
-                scene.Panel(p);
-            }
-        }
-        if (w->showChrome && w->chromeRt.fbo && (w->movable || w->resizable)) {
-            PanelDraw c;
-            c.pose = w->ChromePose();
-            c.width = w->widthM * s;
-            c.height = w->ChromeHeightM() * s;
-            c.texture = w->chromeRt.color.id;
-            c.opacity = w->appear;
-            scene.Panel(c);
-        }
-    }
-    // What's drawn next (lasers, cursors) lies on the windows and mustn't fight them for depth.
-    glDisable(GL_DEPTH_TEST);
-    glDepthMask(GL_TRUE);
 }
 
 }  // namespace rv

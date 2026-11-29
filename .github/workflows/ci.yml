@@ -32,6 +32,13 @@ jobs:
         run: build\pc\bin\Release\rincast-controller-tests.exe
       - name: Controller resource checks
         run: python scripts/validate-controller-resources.py
+      - name: Headset passthrough geometry tests
+        run: |
+          cmake -S headset/tests -B build/headset-tests -G "Visual Studio 17 2022" -A x64
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --build build/headset-tests --config Release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ctest --test-dir build/headset-tests -C Release --output-on-failure
 
   audio-driver:
     name: Audio driver

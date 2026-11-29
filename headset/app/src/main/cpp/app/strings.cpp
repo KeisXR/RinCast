@@ -19,6 +19,8 @@ struct Entry {
 
 // ---------------------------------------------------------------- English (source of truth)
 const Entry kEn[] = {
+    {"desktop.pinDefault", "Pin windows by default"},
+    {"desktop.pinDefaultHint", "New screens and panels follow the menu bar. Use the pin beside a window's handle to change it."},
     {"nav.pcs", "PCs"},
     {"nav.games", "Games"},
     {"nav.vrQuality", "VR quality"},
@@ -206,6 +208,10 @@ const Entry kEn[] = {
     {"kbd.reset", "Reset its size and place"},
 
     {"env.brightness", "Background brightness"},
+    {"env.passthroughHands", "Passthrough hands"},
+    {"env.passthroughHandsHint", "See your real hands over the desktop and games. Experimental; edges may include some of the room."},
+    {"env.passthroughArms", "Include arms"},
+    {"env.passthroughArmsHint", "Uses body tracking permission. Approximate outlines may reveal the room around your sleeves. Disables real fingers on controllers."},
     {"env.space-violet", "Violet Nebula"},
     {"env.space-blue", "Blue Nebula"},
     {"env.space-cyan", "Cyan Nebula"},

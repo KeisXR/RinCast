@@ -10,6 +10,8 @@
 #include "../gfx/sky.h"
 #include "media/music_tracks.h"
 #include "../platform/jni_bridge.h"
+#ifdef __ANDROID__
+#endif
 #include "app.h"
 #include "rc/project.h"
 #include "strings.h"
@@ -648,7 +650,10 @@ bool PageVrQuality(Ui& ui, const Rect& body) {
     if (app.Input().SimultaneousSupported() &&
         CheckRow(ui, c, "fingers", Tr("vr.fingerTracking"), s.fingersWithControllers, exclusive ? Tr("vr.fingerExclusive") : "")) {
         changed = true;
-        if (s.fingersWithControllers && exclusive) s.bodyTracking = false;
+        if (s.fingersWithControllers && exclusive) {
+            s.bodyTracking = false;
+            s.passthroughArms = false;
+        }
     }
     changed |= CheckRow(ui, c, "handsgames", Tr("vr.handsInGames"), s.handsInGames, Tr("vr.handsHint"));
     if (device.FaceSupported(app.Xr()))
@@ -770,6 +775,7 @@ bool PageDesktop(Ui& ui, const Rect& body) {
     ButtonRow b{l.x, l.y};
     if (b.Add(ui, "arrange", Tr("btn.recenter"))) app.Recenter();
     l.y += 64;
+    changed |= CheckRow(ui, l, "pin-default", Tr("desktop.pinDefault"), s.pinWindowsByDefault, Tr("desktop.pinDefaultHint"));
 
     Column c{body.x + w + gap, body.y - scroll, w};
     Section(ui, c, Tr("desktop.qualitySection"));
@@ -800,11 +806,13 @@ bool PageEnvironment(Ui& ui, const Rect& body) {
     bool changed = false;
     const auto& envs = Environments();
     const float gap = 16, cardW = (body.w - 2 * gap) / 3, cardH = 186;
+    static float contentBottom = 0;
+    const float scroll = ui.BeginScroll("environment", body, std::max(0.f, contentBottom - body.y), false);
     int shown = 0;
-    float y = body.y;
+    float y = body.y - scroll;
     for (const EnvironmentInfo& e : envs) {
         if (e.id == Environment::Passthrough && !app.Xr().PassthroughSupported()) continue;
-        const Rect card{body.x + (shown % 3) * (cardW + gap), body.y + (shown / 3) * (cardH + gap), cardW, cardH};
+        const Rect card{body.x + (shown % 3) * (cardW + gap), body.y - scroll + (shown / 3) * (cardH + gap), cardW, cardH};
         y = card.Bottom();
         shown++;
         const std::string id = std::string("env-") + e.key;
@@ -832,11 +840,25 @@ bool PageEnvironment(Ui& ui, const Rect& body) {
         R.TextIn(e.name, {card.x, pic.Bottom() + 2, card.w, 38}, 20, kText, sel ? Face::SemiBold : Face::Medium);
     }
     Column c{body.x, y + 14, cardW * 2 + gap};
+    if (app.Xr().PassthroughMaskSupported()) {
+        const std::string& passthroughError = app.Xr().PassthroughMaskError();
+        changed |= CheckRow(ui, c, "passthrough-hands", Tr("env.passthroughHands"), s.passthroughHands,
+                            s.passthroughHands && !passthroughError.empty() ? passthroughError : Tr("env.passthroughHandsHint"));
+        if (s.passthroughHands && app.Device().ArmsSupported(app.Xr())) {
+            if (CheckRow(ui, c, "passthrough-arms", Tr("env.passthroughArms"), s.passthroughArms,
+                         Tr("env.passthroughArmsHint"))) {
+                changed = true;
+                if (s.passthroughArms && app.Device().BodyExcludesFingers()) s.fingersWithControllers = false;
+            }
+        }
+    }
     float b = s.skyBrightness;
     if (BarRow(ui, c, "brightness", Tr("env.brightness"), b, 0.3f, 1.6f, 0.05f, Percent(s.skyBrightness), true, 1.f)) {
         s.skyBrightness = b;
         changed = true;
     }
+    contentBottom = c.y + scroll;
+    ui.EndScroll();
     return changed;
 }
 
@@ -1343,7 +1365,7 @@ void Build(App& app, WindowManager& wm) {
     g_app = &app;
     auto make = [&](const char* id, int w, int h, float widthM, bool resizable,
                     std::function<void(Ui&, const Rect&)> build) {
-        Window* win = wm.Create(id, WindowKind::Ui);
+        Window* win = wm.Create(id, WindowKind::Ui, app.Settings().pinWindowsByDefault);
         win->canvasW = w;
         win->canvasH = h;
         win->widthM = widthM;
@@ -1354,9 +1376,12 @@ void Build(App& app, WindowManager& wm) {
         win->build = std::move(build);
         return win;
     };
-    make("home", 1240, 860, 1.34f, true, BuildMain)->visible = true;
+    Window* home = make("home", 1240, 860, 1.34f, true, BuildMain);
+    home->visible = true;
+    home->pinnable = true;
     Window* dock = make("dock", 1000, 112, 0.84f, false, BuildDock);
     dock->showChrome = true;
+    dock->movementAnchor = true;
     // The keyboard (keyboard/keyboard.h) sizes, draws and points for itself: both hands at once,
     // its own handles, and the clear space around it lets the ray through.
     Window* kb = make("keyboard", 1600, 700, 0.6f, true, nullptr);
@@ -1366,6 +1391,7 @@ void Build(App& app, WindowManager& wm) {
     kb->showChrome = false;
     Window* stats = make("stats", 420, 740, 0.32f, false, BuildStats);
     stats->showChrome = true;
+    stats->pinnable = true;
     Window* notices = make("notices", 800, 104, 0.68f, false, BuildNotices);
     notices->showChrome = false;
     notices->movable = false;

@@ -15,6 +15,8 @@ using json = nlohmann::json;
 json HeadsetSettings::ToJson() const {
     return {{"environment", environment},
             {"skyBrightness", skyBrightness},
+            {"passthroughHands", passthroughHands},
+            {"passthroughArms", passthroughArms},
             {"language", language},
             {"vrQuality", vrQuality},
             {"vrScale", vrScale},
@@ -34,6 +36,7 @@ json HeadsetSettings::ToJson() const {
             {"curvature", curvature},
             {"sharpLayers", sharpLayers},
             {"desktopInput", desktopInput},
+            {"pinWindowsByDefault", pinWindowsByDefault},
             {"upscaling", upscaling},
             {"frameGeneration", frameGeneration},
             {"bodyTracking", bodyTracking},
@@ -76,6 +79,8 @@ void HeadsetSettings::FromJson(const json& j) {
     };
     get("environment", environment);
     get("skyBrightness", skyBrightness);
+    get("passthroughHands", passthroughHands);
+    get("passthroughArms", passthroughArms);
     get("language", language);
     get("vrQuality", vrQuality);
     // Settings from before the resolution slider: the preset's scale.
@@ -104,6 +109,7 @@ void HeadsetSettings::FromJson(const json& j) {
     get("curvature", curvature);
     get("sharpLayers", sharpLayers);
     get("desktopInput", desktopInput);
+    get("pinWindowsByDefault", pinWindowsByDefault);
     get("upscaling", upscaling);
     get("frameGeneration", frameGeneration);
     get("bodyTracking", bodyTracking);

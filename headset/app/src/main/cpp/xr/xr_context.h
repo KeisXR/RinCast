@@ -98,6 +98,14 @@ class XrContext {
     // Passthrough (XR_FB_passthrough)
     bool PassthroughSupported() const { return m_passthrough != XR_NULL_HANDLE || m_alphaBlend; }
     void SetPassthrough(bool enable);
+    bool PassthroughMaskSupported() const {
+        return m_passthrough && HasExtension(XR_FB_TRIANGLE_MESH_EXTENSION_NAME) &&
+               HasExtension(XR_FB_HAND_TRACKING_MESH_EXTENSION_NAME);
+    }
+    // App-space projected camera geometry, composited above the game and all UI layers.
+    bool UpdatePassthroughMask(const std::vector<XrVector3f>& vertices, const std::vector<uint32_t>& indices, XrTime time);
+    bool PassthroughMaskActive() const { return m_maskActive; }
+    const std::string& PassthroughMaskError() const { return m_maskError; }
     // The lowest CPU and GPU levels the headset scales up from as needed (see the .cpp).
     void SetPerformanceLevels();
     bool PassthroughActive() const { return m_passthroughActive; }
@@ -167,6 +175,23 @@ class XrContext {
     XrPassthroughFB m_passthrough = XR_NULL_HANDLE;
     XrPassthroughLayerFB m_passthroughLayer = XR_NULL_HANDLE;
     bool m_passthroughActive = false;
+    void DestroyPassthroughMask();
+    friend struct PassthroughMaskTest;
+    XrPassthroughLayerFB m_maskLayer = XR_NULL_HANDLE;
+    XrTriangleMeshFB m_maskMesh = XR_NULL_HANDLE;
+    XrGeometryInstanceFB m_maskGeometry = XR_NULL_HANDLE;
+    bool m_maskActive = false;
+    int64_t m_maskRetryNs = 0;
+    std::string m_maskError;
+    uint32_t m_maskVertexCapacity = 0, m_maskTriangleCapacity = 0, m_maskVertexCount = 0;
+    std::vector<uint32_t> m_maskIndices;
+    PFN_xrTriangleMeshBeginUpdateFB m_maskBegin = nullptr;
+    PFN_xrTriangleMeshGetVertexBufferFB m_maskGetVertices = nullptr;
+    PFN_xrTriangleMeshGetIndexBufferFB m_maskGetIndices = nullptr;
+    PFN_xrTriangleMeshEndUpdateFB m_maskEnd = nullptr;
+    PFN_xrTriangleMeshBeginVertexBufferUpdateFB m_maskBeginVertices = nullptr;
+    PFN_xrTriangleMeshEndVertexBufferUpdateFB m_maskEndVertices = nullptr;
+    PFN_xrGeometryInstanceSetTransformFB m_maskTransform = nullptr;
     // Runtimes without XR_FB_passthrough (Android XR) show the cameras behind a frame submitted
     // with the alpha-blend environment mode instead.
     bool m_alphaBlend = false;

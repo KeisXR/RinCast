@@ -118,12 +118,20 @@ function fillOperatorDetails() {
   document.querySelectorAll("[data-download]").forEach((el) => {
     if (info.downloadUrl) el.replaceChildren(h(`<a href="${esc(info.downloadUrl)}">the RinCast releases page</a>`));
   });
+  document.querySelectorAll("[data-legal-note]").forEach((el) => {
+    const links = [];
+    if (info.termsUrl) links.push(`the <a href="${esc(info.termsUrl)}">Terms of Service</a>`);
+    if (info.privacyUrl) links.push(`the <a href="${esc(info.privacyUrl)}">Privacy Policy</a>`);
+    el.innerHTML = info.termsUrl ? `By creating an account, you agree to ${links.join(" and ")}.`
+      : info.privacyUrl ? `How your data is handled: ${links[0]}.` : "";
+    el.hidden = !links.length;
+  });
   document.querySelectorAll("[data-reset-help]").forEach((el) => {
     el.textContent = info.contact ? `Forgot your password? Ask the server's operator: ${info.contact}.` : "Forgot your password? Whoever runs this server can reset it.";
   });
 }
 
-// Links the operator set (privacy policy, legal notice), if this server has them.
+// Links the operator set (privacy policy, terms, legal notice), if this server has them.
 let info = {};
 async function loadInfo() {
   try {
@@ -133,6 +141,7 @@ async function loadInfo() {
     document.documentElement.dataset.signups = info.allowSignups === false ? "closed" : "open";
     const foot = document.getElementById("foot");
     if (info.privacyUrl) foot.append(h(`<a href="${esc(info.privacyUrl)}">Privacy</a>`));
+    if (info.termsUrl) foot.append(h(`<a href="${esc(info.termsUrl)}">Terms</a>`));
     if (info.imprintUrl) foot.append(h(`<a href="${esc(info.imprintUrl)}">Legal notice</a>`));
     if (info.downloadUrl) foot.append(h(`<a href="${esc(info.downloadUrl)}">Download RinCast</a>`));
     fillOperatorDetails();
@@ -220,7 +229,8 @@ function registerPage() {
       <label for="password" data-name="Password">Password</label><input id="password" name="password" type="password" autocomplete="new-password" minlength="8" required aria-describedby="pwHint">
       <div class="field-hint" id="pwHint">At least 8 characters.</div>`,
     submit: "Create account",
-    alt: `Already have an account? <a href="/login${location.search}" data-link>Sign in</a>.`,
+    alt: `Already have an account? <a href="/login${location.search}" data-link>Sign in</a>.
+          <br><span data-legal-note hidden></span>`,
     onSubmit: async (v) => {
       session.set(await api("/auth/register", { method: "POST", body: { ...v, deviceKind: "web" }, auth: false }));
       go(next);

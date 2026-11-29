@@ -89,6 +89,7 @@ func main() {
 	maxUsers := flag.Int("max-users", envInt("RINCAST_MAX_USERS", 0), "maximum number of accounts (0 = no limit)")
 	privacyURL := flag.String("privacy-url", envOr("RINCAST_PRIVACY_URL", ""), "link to the privacy policy, shown on the account site")
 	imprintURL := flag.String("imprint-url", envOr("RINCAST_IMPRINT_URL", ""), "link to the legal notice, shown on the account site")
+	termsURL := flag.String("terms-url", envOr("RINCAST_TERMS_URL", ""), "link to the terms of service, shown on the account site")
 	downloadURL := flag.String("download-url", envOr("RINCAST_DOWNLOAD_URL", ""), "where to get the apps, shown on the account site")
 	contact := flag.String("contact", envOr("RINCAST_CONTACT", ""), "how to reach the operator, shown next to the password help")
 	resetEmail := flag.String("reset-password", "", "set a new random password for this account's email, print it and exit (stop the server first)")
@@ -137,8 +138,9 @@ func main() {
 		AllowSignups:   *allowSignups,
 		TrustProxy:     *trustProxy,
 		MaxUsers:       *maxUsers,
-		PrivacyURL:     *privacyURL,
-		ImprintURL:     *imprintURL,
+		PrivacyURL:     orLegalPage(*privacyURL, "privacy"),
+		ImprintURL:     orLegalPage(*imprintURL, "imprint"),
+		TermsURL:       orLegalPage(*termsURL, "terms"),
 		DownloadURL:    *downloadURL,
 		Contact:        *contact,
 	}, store, hub, key)

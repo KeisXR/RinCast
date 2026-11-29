@@ -15,6 +15,7 @@
 #include <vector>
 
 #include "../gfx/scene.h"
+#include "../gfx/hand_renderer.h"
 #include "../gfx/sky.h"
 #include "../gfx/ui_renderer.h"
 #include "../media/audio.h"
@@ -202,6 +203,10 @@ class App {
     SkyRenderer m_sky;
     UiRenderer m_ui;
     SceneRenderer m_scene;
+    HandRenderer m_hands;
+    TrackedArm m_passthroughArms[2];
+    std::vector<XrVector3f> m_passthroughVertices;
+    std::vector<uint32_t> m_passthroughIndices;
     WindowManager m_windows;
     Discovery m_discovery;
     Cloud m_cloud;

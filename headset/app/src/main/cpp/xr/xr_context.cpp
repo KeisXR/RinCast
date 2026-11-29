@@ -72,6 +72,11 @@ const char* XrResultString(XrResult r) {
         case XR_ERROR_VALIDATION_FAILURE: return "XR_ERROR_VALIDATION_FAILURE";
         case XR_ERROR_GRAPHICS_DEVICE_INVALID: return "XR_ERROR_GRAPHICS_DEVICE_INVALID";
         case XR_ERROR_CALL_ORDER_INVALID: return "XR_ERROR_CALL_ORDER_INVALID";
+        case XR_ERROR_INSUFFICIENT_RESOURCES_PASSTHROUGH_FB: return "XR_ERROR_INSUFFICIENT_RESOURCES_PASSTHROUGH_FB";
+        case XR_ERROR_UNEXPECTED_STATE_PASSTHROUGH_FB: return "XR_ERROR_UNEXPECTED_STATE_PASSTHROUGH_FB";
+        case XR_ERROR_NOT_PERMITTED_PASSTHROUGH_FB: return "XR_ERROR_NOT_PERMITTED_PASSTHROUGH_FB";
+        case XR_ERROR_FEATURE_UNSUPPORTED: return "XR_ERROR_FEATURE_UNSUPPORTED";
+        case XR_ERROR_LIMIT_REACHED: return "XR_ERROR_LIMIT_REACHED";
         case XR_ERROR_SWAPCHAIN_FORMAT_UNSUPPORTED: return "XR_ERROR_SWAPCHAIN_FORMAT_UNSUPPORTED";
         case XR_SESSION_LOSS_PENDING: return "XR_SESSION_LOSS_PENDING";
         default: {
@@ -153,6 +158,8 @@ bool XrContext::CreateInstance(android_app* app, const std::vector<const char*>&
                             XR_FB_COMPOSITION_LAYER_ALPHA_BLEND_EXTENSION_NAME,
                             XR_EXT_HAND_TRACKING_EXTENSION_NAME,
                             XR_FB_HAND_TRACKING_AIM_EXTENSION_NAME,
+                            XR_FB_HAND_TRACKING_MESH_EXTENSION_NAME,
+                            XR_FB_TRIANGLE_MESH_EXTENSION_NAME,
                             XR_META_SIMULTANEOUS_HANDS_AND_CONTROLLERS_EXTENSION_NAME,
                             XR_META_DETACHED_CONTROLLERS_EXTENSION_NAME,
                             XR_EXT_LOCAL_FLOOR_EXTENSION_NAME,
@@ -396,6 +403,7 @@ bool XrContext::StartSession(bool preferStage, bool velocitiesFromPoses) {
 }
 
 void XrContext::Shutdown() {
+    DestroyPassthroughMask();
     for (auto& e : m_eyes) DestroySwapchain(e);
     if (m_passthroughLayer) GetProc<PFN_xrDestroyPassthroughLayerFB>(m_instance, "xrDestroyPassthroughLayerFB")(m_passthroughLayer);
     if (m_passthrough) GetProc<PFN_xrDestroyPassthroughFB>(m_instance, "xrDestroyPassthroughFB")(m_passthrough);
@@ -638,6 +646,7 @@ void XrContext::EndFrame(const FrameState& frame, const std::vector<const XrComp
     if (projectionHasAlpha) proj.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
 
     std::vector<const XrCompositionLayerBaseHeader*> layers;
+    XrCompositionLayerPassthroughFB mask{XR_TYPE_COMPOSITION_LAYER_PASSTHROUGH_FB};
     XrCompositionLayerPassthroughFB pt{XR_TYPE_COMPOSITION_LAYER_PASSTHROUGH_FB};
     if (m_passthroughActive && m_passthroughLayer) {
         pt.layerHandle = m_passthroughLayer;
@@ -648,6 +657,11 @@ void XrContext::EndFrame(const FrameState& frame, const std::vector<const XrComp
         layers.insert(layers.end(), underlays.begin(), underlays.end());
         if (eyeLayer) layers.push_back(reinterpret_cast<XrCompositionLayerBaseHeader*>(&proj));
         layers.insert(layers.end(), overlays.begin(), overlays.end());
+        if (m_maskActive) {
+            mask.layerHandle = m_maskLayer;
+            mask.flags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
+            layers.push_back(reinterpret_cast<XrCompositionLayerBaseHeader*>(&mask));
+        }
     }
     XrFrameEndInfo fei{XR_TYPE_FRAME_END_INFO};
     fei.displayTime = frame.predictedDisplayTime;
@@ -729,11 +743,11 @@ void XrContext::SetPassthrough(bool enable) {
     }
     if (!m_passthrough || !m_passthroughLayer) return;
     if (enable) {
-        GetProc<PFN_xrPassthroughStartFB>(m_instance, "xrPassthroughStartFB")(m_passthrough);
+        if (!m_maskActive) GetProc<PFN_xrPassthroughStartFB>(m_instance, "xrPassthroughStartFB")(m_passthrough);
         GetProc<PFN_xrPassthroughLayerResumeFB>(m_instance, "xrPassthroughLayerResumeFB")(m_passthroughLayer);
     } else {
         GetProc<PFN_xrPassthroughLayerPauseFB>(m_instance, "xrPassthroughLayerPauseFB")(m_passthroughLayer);
-        GetProc<PFN_xrPassthroughPauseFB>(m_instance, "xrPassthroughPauseFB")(m_passthrough);
+        if (!m_maskActive) GetProc<PFN_xrPassthroughPauseFB>(m_instance, "xrPassthroughPauseFB")(m_passthrough);
     }
     m_passthroughActive = enable;
 }

@@ -209,6 +209,11 @@ bool XrInput::Init(XrContext& xr, const std::vector<ControllerProfile>& profiles
         PFN_xrVoidFunction f = nullptr;
         xrGetInstanceProcAddr(inst, "xrLocateHandJointsEXT", &f);
         m_locateJoints = reinterpret_cast<PFN_xrLocateHandJointsEXT>(f);
+        if (xr.HasExtension(XR_FB_HAND_TRACKING_MESH_EXTENSION_NAME)) {
+            f = nullptr;
+            xrGetInstanceProcAddr(inst, "xrGetHandMeshFB", &f);
+            m_getHandMesh = reinterpret_cast<PFN_xrGetHandMeshFB>(f);
+        }
         m_createTracker = create;
         m_session = xr.Session();
         if (!CreateHandTrackers()) RC_LOGI("Hand tracking isn't available yet (permission?); trying again");
@@ -404,17 +409,24 @@ void XrInput::UpdateHandTracking(XrTime time) {
     }
 }
 
-bool XrInput::LocateHandJoints(int hand, XrTime time, rc::Pose out[rc::kHandJointCount]) const {
+bool XrInput::GetHandMesh(int hand, XrHandTrackingMeshFB& mesh) const {
+    return m_getHandMesh && m_trackers[hand] && XR_SUCCEEDED(m_getHandMesh(m_trackers[hand], &mesh));
+}
+
+bool XrInput::LocateHandJoints(int hand, XrTime time, rc::Pose out[rc::kHandJointCount], float* scale) const {
     static_assert(rc::kHandJointCount == XR_HAND_JOINT_COUNT_EXT);
     if (!m_locateJoints || !m_trackers[hand]) return false;
     XrHandJointLocationEXT joints[XR_HAND_JOINT_COUNT_EXT];
     XrHandJointLocationsEXT locs{XR_TYPE_HAND_JOINT_LOCATIONS_EXT};
     locs.jointCount = XR_HAND_JOINT_COUNT_EXT;
     locs.jointLocations = joints;
+    XrHandTrackingScaleFB handScale{XR_TYPE_HAND_TRACKING_SCALE_FB};
+    if (scale && m_getHandMesh) locs.next = &handScale;
     XrHandJointsLocateInfoEXT li{XR_TYPE_HAND_JOINTS_LOCATE_INFO_EXT};
     li.baseSpace = m_xr->AppSpace();
     li.time = time;
     if (XR_FAILED(m_locateJoints(m_trackers[hand], &li, &locs)) || !locs.isActive) return false;
+    if (scale) *scale = m_getHandMesh ? handScale.currentOutput : 1.f;
     constexpr XrSpaceLocationFlags kValid = XR_SPACE_LOCATION_POSITION_VALID_BIT | XR_SPACE_LOCATION_ORIENTATION_VALID_BIT;
     for (int i = 0; i < XR_HAND_JOINT_COUNT_EXT; i++) {
         if ((joints[i].locationFlags & kValid) != kValid) return false;

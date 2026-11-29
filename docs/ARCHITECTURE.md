@@ -93,6 +93,22 @@ A PortCls/WaveRT kernel driver derived from Microsoft's SimpleAudioSample. It is
 - `ui/`: an immediate-mode widget toolkit and the 3D `WindowManager`. Windows can be moved by grabbing their handle bar, pushed and pulled with the thumbstick, and resized from the corners. They render into per-window render targets that are redrawn only when dirty.
 - `app/`: the `App` state machine (`Home → Connecting → Desktop ⇄ LaunchingVr → Vr`) and the window contents (`screens.cpp`).
 
+### Passthrough hands and arms
+
+The Environment settings can enable a projected passthrough overlay on Quest
+(`XR_FB_passthrough` + `XR_FB_triangle_mesh`). The runtime's hand mesh is skinned into
+app space; optional tapered arm capsules follow the body tracker's shoulder, elbow and
+wrist positions. The mutable mask is updated at the predicted display time and submitted
+above all video and UI layers, so it also works during PC VR without rendering an extra eye
+layer. It is a geometric approximation, not camera segmentation: sleeves and tracking/camera
+misalignment can expose some of the room at the edges. Missing tracking removes the affected
+geometry; an empty mask pauses its passthrough layer.
+
+Arm tracking uses the same Quest body tracker as the SteamVR body feature, but can run
+without a connected PC and works with the upper-body API alone. It requests body tracking
+permission when enabled and excludes simultaneous controller/finger tracking. Defaults are
+off. The capsule bounds and index offsets have host tests in `headset/tests`, run in Windows CI.
+
 ### Monitors
 Each monitor is a separate video stream. It is shown as an `XrCompositionLayerQuad` or `XrCompositionLayerCylinderKHR`, so text stays sharp, and placed under the eye buffer with a hole punched through the eye buffer. With "Sharp text" off, monitors are drawn as textured meshes instead.
 

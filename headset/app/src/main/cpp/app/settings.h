@@ -17,6 +17,8 @@ struct HeadsetSettings {
     // Environment
     std::string environment = "space-violet";
     float skyBrightness = 1.0f;
+    bool passthroughHands = false;      // camera imagery over the tracked hand silhouettes
+    bool passthroughArms = false;       // extend the mask using body tracking (approximate outline)
 
     // Interface
     std::string language = "auto";      // auto | en | zh-CN | de | es | fr | ja
@@ -46,6 +48,7 @@ struct HeadsetSettings {
     bool sharpLayers = true;            // monitors as compositor layers
     float screenDistance = 1.35f;
     bool desktopInput = true;           // send pointer and click events to PC monitors
+    bool pinWindowsByDefault = false;    // newly opened desktop screens and panels follow the dock
 
     // Audio
     bool streamAudio = true;

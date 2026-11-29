@@ -281,7 +281,9 @@ the Screen Recording / Accessibility consents the user grants at runtime.
 
 `dist\RinCast-<version>-Setup.exe` is the installer most people use: the package folder packed
 into RinCast's setup program (`pc/installer/setup`), with a window for the folder and the
-options. It runs `install.ps1` hidden, and installs `Uninstall RinCast.exe` for **Installed apps**.
+options. It runs `install.ps1` hidden, and installs `Uninstall RinCast.exe` for **Installed apps**:
+a separate build of the same source (`RC_UNINSTALLER`) that does what `uninstall.ps1` does itself,
+without a payload or PowerShell.
 Both take `--quiet` for unattended use; setup also takes `--dir <folder>` and
 `--allow-public`, the uninstaller `--keep-settings`. For working on it, `--render <page>
 <file.bmp>` draws a page without running anything, and `--extract <folder>` unpacks the files.

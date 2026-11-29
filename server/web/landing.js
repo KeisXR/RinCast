@@ -18,6 +18,7 @@ fetch("/api/v1/info")
       foot.append(a);
     };
     if (info.privacyUrl) link("Privacy", info.privacyUrl);
+    if (info.termsUrl) link("Terms", info.termsUrl);
     if (info.imprintUrl) link("Legal notice", info.imprintUrl);
     if (info.downloadUrl) {
       document.getElementById("notYet").hidden = true;

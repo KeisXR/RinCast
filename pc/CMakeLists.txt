@@ -58,6 +58,12 @@ set_target_properties(rincast-setup PROPERTIES OUTPUT_NAME "RinCast Setup")
 target_compile_definitions(rincast-setup PRIVATE UNICODE _UNICODE)
 target_link_libraries(rincast-setup PRIVATE dwmapi shell32 ole32)
 target_link_options(rincast-setup PRIVATE /MANIFEST:NO)
+# Its uninstaller: the same source without the payload and install steps.
+add_executable(rincast-uninstall WIN32 installer/setup/setup.cpp installer/setup/setup.rc)
+set_target_properties(rincast-uninstall PROPERTIES OUTPUT_NAME "Uninstall RinCast")
+target_compile_definitions(rincast-uninstall PRIVATE UNICODE _UNICODE RC_UNINSTALLER)
+target_link_libraries(rincast-uninstall PRIVATE dwmapi shell32 ole32 oleaut32 crypt32)
+target_link_options(rincast-uninstall PRIVATE /MANIFEST:NO)
 
 # Developer tool: simulates a headset against a running streamer.
 add_executable(headset-sim ../tools/headset-sim/main.cpp)

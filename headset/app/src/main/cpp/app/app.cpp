@@ -21,6 +21,7 @@
 #include <cstring>
 
 #include "../platform/jni_bridge.h"
+#include "../gfx/passthrough_geometry.h"
 
 #include <net/if.h>
 #include "rc/hand_skeleton.h"
@@ -191,6 +192,7 @@ void App::Init() {
     };
     if (!m_keyboard.Init(m_assets, kbOut)) RC_LOGE("Keyboard: its assets are missing");
     m_scene.Init();
+    m_hands.Init();
     m_windows.Init(&m_ui, &m_scene);
     m_xr.SetRefreshRate(m_settings.refreshRate);
     m_discovery.Start(Platform::DeviceId(), Platform::DeviceModel());
@@ -246,6 +248,8 @@ void App::Shutdown() {
     for (auto& [id, sc] : m_uiLayers) m_xr.DestroySwapchain(sc);
     m_xr.DestroySwapchain(m_vrSwapchain);
     m_xr.DestroySwapchain(m_statsLayer);
+    m_hands.Destroy();
+    m_headset->StopBody();
     m_xr.Shutdown();
     Platform::SetStreamingLocks(false);
 }
@@ -742,12 +746,14 @@ void App::ToggleWindow(const std::string& id, bool show) {
     Window* w = m_windows.Find(id);
     if (!w) return;
     if (show && !w->visible) {
+        const Pose before = w->pose;
         // Re-open in front of the user if it's far behind them.
         const Vec3 toWin = Normalize(w->pose.position - m_head.position);
         // Transient panels always open where the user is looking; the dock, stats and
         // overlays keep their own slot so they never stack on top of each other.
         const bool transient = id == "home" || id == "keyboard" || id == "vr-overlay" || id == "notices" || id == "launch";
-        if (transient || !m_placed.count(id) || Dot(toWin, m_head.Forward()) < 0.3f) {
+        const bool followsDock = w->pinnable && w->pinned;
+        if ((transient && !followsDock) || !m_placed.count(id) || (!followsDock && Dot(toWin, m_head.Forward()) < 0.3f)) {
             if (id == "keyboard") {
                 w->roll = 0;
                 w->pose = m_keyboard.PlaceInFront(m_head);
@@ -766,6 +772,7 @@ void App::ToggleWindow(const std::string& id, bool show) {
                 w->pose = WindowManager::PlaceInFront(m_head, 1.3f, 0, -0.05f, 0);
             m_placed.insert(id);
             w->appear = 0;
+            m_windows.FollowAnchorMove(*w, before);
         }
     }
     w->visible = show;
@@ -1203,7 +1210,7 @@ void App::ConfigureDesktopStreams(const json& streams) {
         m_client.ResetStream(id);
         if (m_monitorLayers.count(id)) m_xr.DestroySwapchain(m_monitorLayers[id]);
         m_monitorLayers.erase(id);
-        Window* w = m_windows.Create("monitor-" + std::to_string(id), WindowKind::Video);
+        Window* w = m_windows.Create("monitor-" + std::to_string(id), WindowKind::Video, m_settings.pinWindowsByDefault);
         w->title = d.name;
         w->aspect = float(d.height) / float(d.width);
         w->minWidthM = 0.4f;
@@ -1284,7 +1291,10 @@ void App::CreateVrSwapchain() {
 
 void App::LayoutHome(bool force) {
     Window* home = m_windows.Find("home");
-    if (home && (force || home->appear < 0.01f)) home->pose = WindowManager::PlaceInFront(m_head, 1.3f, 0, -0.05f);
+    if (home && (force || home->appear < 0.01f)) {
+        home->pose = WindowManager::PlaceInFront(m_head, 1.3f, 0, -0.05f);
+        m_placed.insert("home");
+    }
 }
 
 void App::LayoutMonitors(bool force) {
@@ -1400,12 +1410,12 @@ void App::Frame() {
     }
     if (m_disconnectRequested) DisconnectNow();
     UpdateMode(dt);
+    UpdateBody(frame);
     UpdateInput(frame, dt);
     if (m_client.GetState() == StreamClient::State::Connected) {
         UpdateTracking(frame);
     } else {
-        // Neither is any use without a PC, and hand tracking runs slower with simultaneous on.
-        m_headset->StopBody();
+        // Simultaneous controller/finger tracking is only useful in a PC game.
         m_input.SetSimultaneous(false);
     }
     // The monitors' pictures, for what is drawn with them below. The game's picture waits for
@@ -1417,6 +1427,20 @@ void App::Frame() {
     // Environment / passthrough.
     const Environment env = EnvironmentFromKey(m_settings.environment);
     m_xr.SetPassthrough(env == Environment::Passthrough && m_mode != Mode::Vr);
+    const bool passthroughHands = m_settings.passthroughHands && m_xr.PassthroughMaskSupported();
+    m_hands.Update(m_input, frame.predictedDisplayTime,
+                   m_mode != Mode::Vr || m_vrOverlay || passthroughHands);
+    m_passthroughVertices.clear();
+    m_passthroughIndices.clear();
+    if (passthroughHands && frame.shouldRender) {
+        m_hands.AppendPassthroughMesh(m_passthroughVertices, m_passthroughIndices);
+        for (const auto& arm : m_passthroughArms) {
+            if (!arm.valid) continue;
+            AppendArmCapsule(arm.shoulder, arm.elbow, 0.075f, 0.05f, m_passthroughVertices, m_passthroughIndices);
+            AppendArmCapsule(arm.elbow, arm.wrist, 0.05f, 0.035f, m_passthroughVertices, m_passthroughIndices);
+        }
+    }
+    m_xr.UpdatePassthroughMask(m_passthroughVertices, m_passthroughIndices, frame.predictedDisplayTime);
 
     // During a game with nothing on top, drawing an empty eye layer over the stream would
     // only cost GPU time and heat. The performance overlay alone doesn't need it either: it
@@ -2002,7 +2026,6 @@ void App::UpdateTracking(const FrameState& frame) {
         held.relocateHead = held.relocateGrip[0] = held.relocateGrip[1] = false;  // just located
         SendPose(held);
     }
-    UpdateBody(frame);
     UpdateFace(frame);
 }
 
@@ -2017,12 +2040,17 @@ bool App::ReadGaze(XrTime time, rc::GazePayload& out) {
 }
 
 void App::UpdateBody(const FrameState& frame) {
-    const bool body = m_settings.bodyTracking && m_mode == Mode::Vr && m_headset->BodySupported(m_xr);
+    const bool body = m_settings.bodyTracking && m_mode == Mode::Vr &&
+                      m_client.GetState() == StreamClient::State::Connected && m_headset->BodySupported(m_xr);
+    const bool arms = m_settings.passthroughHands && m_settings.passthroughArms &&
+                      m_xr.PassthroughMaskSupported() && m_headset->ArmsSupported(m_xr);
+    const bool tracking = body || arms;
+    m_passthroughArms[0] = m_passthroughArms[1] = {};
     // Stop body tracking before simultaneous tracking starts, and the other way round.
-    if (!body) m_headset->StopBody();
+    if (!tracking) m_headset->StopBody();
     m_input.SetSimultaneous(m_settings.fingersWithControllers && m_mode == Mode::Vr &&
-                            !(m_settings.bodyTracking && m_headset->BodyExcludesFingers()));
-    if (!body) return;
+                            !(tracking && m_headset->BodyExcludesFingers()));
+    if (!tracking) return;
     if (!m_bodyPermissionAsked) {
         m_bodyPermissionAsked = true;
         Platform::RequestPermissions(m_headset->BodyPermissions());
@@ -2030,7 +2058,8 @@ void App::UpdateBody(const FrameState& frame) {
     rc::BodyTrackingPayload b{};
     // For the current frame rather than the stream's prediction: body estimates are the
     // headset's own best guess already, and fail when asked far ahead.
-    if (m_headset->LocateBody(m_xr, frame.predictedDisplayTime, b)) m_client.SendBody(b);
+    if (body && m_headset->LocateBody(m_xr, frame.predictedDisplayTime, b)) m_client.SendBody(b);
+    if (arms) m_headset->LocateArms(m_xr, frame.predictedDisplayTime, m_passthroughArms);
 }
 
 void App::UpdateFace(const FrameState& frame) {
@@ -2566,6 +2595,7 @@ void App::RenderEyes(const FrameState& frame, float dt) {
 
         m_scene.SetViewProjection(viewProj, v.pose.position);
         m_windows.Draw(m_scene);
+        if (!m_xr.PassthroughMaskActive()) m_hands.Draw(viewProj, v.pose.position);
 
         // Lasers.
         for (int h = 0; h < 2; h++) {
@@ -2578,7 +2608,7 @@ void App::RenderEyes(const FrameState& frame, float dt) {
             const Color start = Color(1.f, 1.f, 1.f, 0.0f);
             const Color tip = Mix(Color(1.f, 1.f, 1.f, hit.window ? 0.6f : 0.3f), Color(0.42f, 0.7f, 1.f, 0.9f), press);
             m_scene.Beam(r.origin + r.dir * 0.03f, end, 0.0035f, start, tip);
-            m_scene.ControllerOrb(m_input.Hand(h).aim, Color(1, 1, 1, 0.65f));
+            if (!m_hands.Visible(h)) m_scene.ControllerOrb(m_input.Hand(h).aim, Color(1, 1, 1, 0.65f));
             if (hit.window) {
                 const bool onMonitor = hit.window->kind == WindowKind::Video && hit.zone == HitZone::Content;
                 // The PC cursor is part of the video; keep our dot subtle there.

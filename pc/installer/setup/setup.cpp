@@ -1,11 +1,13 @@
-// RinCast's setup and uninstaller: one small program.
+// RinCast's setup and uninstaller: two small programs from this one file.
 //
 //   RinCast-<version>-Setup.exe            installs, with a window (or --quiet without one)
-//   Uninstall RinCast.exe [--quiet]        removes it again (Apps > Installed apps runs this)
 //   RinCast Setup.exe --pack <dir> <out>   build step: this program plus the files of <dir>
+//   Uninstall RinCast.exe [--quiet]        removes it again (Apps > Installed apps runs this);
+//                                          built with RC_UNINSTALLER
 //
-// The files travel appended to the program. The steps themselves are install.ps1 and
-// uninstall.ps1 from the package, run hidden: the same ones a manual install uses.
+// The setup's files travel appended to it, and its steps are install.ps1 from the package: the
+// same one a manual install uses. The uninstaller does its steps itself (uninstall.ps1 is the
+// same for manual installs), so it carries no payload and starts no script host.
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
@@ -14,6 +16,11 @@
 #include <shlobj.h>
 #include <shobjidl.h>
 #include <tlhelp32.h>
+#ifdef RC_UNINSTALLER
+#include <netfw.h>
+#include <sddl.h>
+#include <wincrypt.h>
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -58,6 +65,7 @@ std::wstring SelfPath() {
     return p;
 }
 
+#ifndef RC_UNINSTALLER
 bool IsElevated() {
     HANDLE token = nullptr;
     TOKEN_ELEVATION e{};
@@ -67,6 +75,7 @@ bool IsElevated() {
     if (token) CloseHandle(token);
     return ok && e.TokenIsElevated;
 }
+#endif
 
 std::wstring RegString(const wchar_t* name) {
     wchar_t buf[1024];
@@ -91,6 +100,18 @@ void OpenAsUser(const std::wstring& target) {
     ShellExecuteW(nullptr, L"open", L"explorer.exe", (L"\"" + target + L"\"").c_str(), nullptr, SW_SHOWNORMAL);
 }
 
+struct Progress {
+    std::function<void(const std::wstring&)> step;     // "Copying files to ..."
+    std::function<void(const std::wstring&)> warning;  // worth showing at the end
+};
+
+struct Options {
+    std::wstring dir;
+    bool allowPublic = false;
+    bool keepSettings = false;
+};
+
+#ifndef RC_UNINSTALLER
 // ---- the payload: files appended to this program ----------------------------------------
 // [file]... then [u64 start][u32 count][magic]. Each file: u32 path length, UTF-8 path with
 // '/', u64 size, bytes.
@@ -165,11 +186,6 @@ bool Extract(const fs::path& to) {
 
 // ---- running the steps ------------------------------------------------------------------
 
-struct Progress {
-    std::function<void(const std::wstring&)> step;     // "Copying files to ..."
-    std::function<void(const std::wstring&)> warning;  // worth showing at the end
-};
-
 // Runs a script hidden and reports its "-> " steps. Returns its exit code; `error` gets the
 // line that says why it failed, and `log` everything.
 int RunScript(const fs::path& script, const std::wstring& args, const Progress& p, std::wstring& error, std::wstring& log) {
@@ -220,12 +236,6 @@ int RunScript(const fs::path& script, const std::wstring& args, const Progress& 
     return int(code);
 }
 
-struct Options {
-    std::wstring dir;
-    bool allowPublic = false;
-    bool keepSettings = false;
-};
-
 int Install(const Options& o, const Progress& p, std::wstring& error, std::wstring& log) {
     wchar_t temp[MAX_PATH];
     GetTempPathW(MAX_PATH, temp);
@@ -245,14 +255,227 @@ int Install(const Options& o, const Progress& p, std::wstring& error, std::wstri
     return code;
 }
 
-int Uninstall(const Options& o, const Progress& p, std::wstring& error, std::wstring& log) {
-    p.step(L"Removing RinCast");
-    const fs::path script = fs::path(o.dir) / L"uninstall.ps1";
-    if (!fs::exists(script)) {
-        error = L"RinCast's uninstaller is missing from " + o.dir + L".";
-        return 1;
+#else  // RC_UNINSTALLER
+// ---- removing RinCast: what uninstall.ps1 does for a manual install --------------------------
+
+std::wstring RegString(HKEY root, const std::wstring& key, const wchar_t* name) {
+    wchar_t buf[1024];
+    DWORD size = sizeof(buf);
+    if (RegGetValueW(root, key.c_str(), name, RRF_RT_REG_SZ, nullptr, buf, &size) != ERROR_SUCCESS) return {};
+    return buf;
+}
+
+std::wstring TokenSid(HANDLE process) {
+    HANDLE token = nullptr;
+    if (!OpenProcessToken(process, TOKEN_QUERY, &token)) return {};
+    std::wstring sid;
+    DWORD size = 0;
+    GetTokenInformation(token, TokenUser, nullptr, 0, &size);
+    std::vector<BYTE> buf(size);
+    LPWSTR text = nullptr;
+    if (size && GetTokenInformation(token, TokenUser, buf.data(), size, &size) &&
+        ConvertSidToStringSidW(reinterpret_cast<TOKEN_USER*>(buf.data())->User.Sid, &text)) {
+        sid = text;
+        LocalFree(text);
     }
-    return RunScript(script, o.keepSettings ? L"-KeepSettings" : L"", p, error, log);
+    CloseHandle(token);
+    return sid;
+}
+
+// The account at the desktop, which can differ from the administrator this runs as: its
+// Explorer in this session.
+std::wstring DesktopUserSid() {
+    DWORD session = 0;
+    ProcessIdToSessionId(GetCurrentProcessId(), &session);
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    std::wstring sid;
+    if (snap != INVALID_HANDLE_VALUE) {
+        PROCESSENTRY32W pe{sizeof(pe)};
+        for (BOOL more = Process32FirstW(snap, &pe); more && sid.empty(); more = Process32NextW(snap, &pe)) {
+            DWORD s = 0;
+            if (_wcsicmp(pe.szExeFile, L"explorer.exe") != 0 || !ProcessIdToSessionId(pe.th32ProcessID, &s) || s != session) continue;
+            if (HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pe.th32ProcessID)) {
+                sid = TokenSid(h);
+                CloseHandle(h);
+            }
+        }
+        CloseHandle(snap);
+    }
+    HKEY hive = nullptr;
+    if (!sid.empty() && RegOpenKeyExW(HKEY_USERS, sid.c_str(), 0, KEY_READ, &hive) == ERROR_SUCCESS) {
+        RegCloseKey(hive);
+        return sid;
+    }
+    return TokenSid(GetCurrentProcess());
+}
+
+// Runs a program and waits for it; console tools get no window.
+DWORD RunAndWait(const std::wstring& exe, const std::wstring& args, bool console) {
+    std::wstring cmd = L"\"" + exe + L"\" " + args;
+    STARTUPINFOW si{sizeof(si)};
+    PROCESS_INFORMATION pi{};
+    if (!CreateProcessW(exe.c_str(), cmd.data(), nullptr, nullptr, FALSE, console ? CREATE_NO_WINDOW : 0, nullptr, nullptr, &si, &pi))
+        return DWORD(-1);
+    WaitForSingleObject(pi.hProcess, 60'000);
+    DWORD code = DWORD(-1);
+    GetExitCodeProcess(pi.hProcess, &code);
+    CloseHandle(pi.hProcess);
+    CloseHandle(pi.hThread);
+    return code;
+}
+
+void CloseStreamer() {
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE) return;
+    PROCESSENTRY32W pe{sizeof(pe)};
+    for (BOOL more = Process32FirstW(snap, &pe); more; more = Process32NextW(snap, &pe)) {
+        if (_wcsicmp(pe.szExeFile, L"RinCast Streamer.exe") != 0) continue;
+        if (HANDLE h = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, pe.th32ProcessID)) {
+            TerminateProcess(h, 0);
+            WaitForSingleObject(h, 10'000);  // the exe stays locked until it has really gone
+            CloseHandle(h);
+        }
+    }
+    CloseHandle(snap);
+}
+
+// The rules install.ps1 adds (group "RinCast") and the one the streamer adds itself.
+void RemoveFirewallRules() {
+    INetFwPolicy2* policy = nullptr;
+    if (FAILED(CoCreateInstance(__uuidof(NetFwPolicy2), nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&policy)))) return;
+    INetFwRules* rules = nullptr;
+    std::vector<std::wstring> names;
+    if (SUCCEEDED(policy->get_Rules(&rules))) {
+        IUnknown* unk = nullptr;
+        IEnumVARIANT* rulesEnum = nullptr;
+        if (SUCCEEDED(rules->get__NewEnum(&unk)) && SUCCEEDED(unk->QueryInterface(IID_PPV_ARGS(&rulesEnum)))) {
+            VARIANT v;
+            VariantInit(&v);
+            ULONG got = 0;
+            while (rulesEnum->Next(1, &v, &got) == S_OK) {
+                INetFwRule* rule = nullptr;
+                if (v.vt == VT_DISPATCH && v.pdispVal && SUCCEEDED(v.pdispVal->QueryInterface(IID_PPV_ARGS(&rule)))) {
+                    BSTR name = nullptr, group = nullptr;
+                    rule->get_Name(&name);
+                    rule->get_Grouping(&group);
+                    if (name && ((group && _wcsicmp(group, L"RinCast") == 0) || _wcsicmp(name, L"RinCast Streamer") == 0 ||
+                                 _wcsicmp(name, L"RinCast Streamer (USB cable)") == 0))
+                        names.push_back(name);
+                    SysFreeString(name);
+                    SysFreeString(group);
+                    rule->Release();
+                }
+                VariantClear(&v);
+            }
+            rulesEnum->Release();
+        }
+        if (unk) unk->Release();
+        // Once per rule found: several can share a name.
+        for (const auto& n : names) {
+            BSTR b = SysAllocString(n.c_str());
+            rules->Remove(b);
+            SysFreeString(b);
+        }
+        rules->Release();
+    }
+    policy->Release();
+}
+
+// The test certificate a development build's audio driver brought (scripts\audio\test-sign.ps1).
+void RemoveTestCertificate() {
+    for (const wchar_t* name : {L"Root", L"TrustedPublisher"}) {
+        HCERTSTORE store = CertOpenStore(CERT_STORE_PROV_SYSTEM_W, 0, 0, CERT_SYSTEM_STORE_LOCAL_MACHINE, name);
+        if (!store) continue;
+        PCCERT_CONTEXT c = nullptr;
+        while ((c = CertFindCertificateInStore(store, X509_ASN_ENCODING, 0, CERT_FIND_SUBJECT_STR_W, L"RinCast Test Signing", c))) {
+            wchar_t cn[256] = {};
+            CertGetNameStringW(c, CERT_NAME_SIMPLE_DISPLAY_TYPE, 0, nullptr, cn, 256);
+            if (wcscmp(cn, L"RinCast Test Signing") == 0) CertDeleteCertificateFromStore(CertDuplicateCertificateContext(c));
+        }
+        CertCloseStore(store, 0);
+    }
+}
+
+int Uninstall(const Options& o, const Progress& p, std::wstring& /*error*/, std::wstring& /*log*/) {
+    const fs::path dir = fs::path(o.dir);
+    const std::wstring userSid = DesktopUserSid();
+    const bool sameUser = userSid == TokenSid(GetCurrentProcess());
+    const std::wstring hive = userSid + L"\\";
+
+    p.step(L"Closing RinCast Streamer");
+    CloseStreamer();
+    // Windows' default audio devices, if the streamer had switched them to the headset's. They
+    // are kept in the desktop user's profile, so only when that's this account.
+    const fs::path streamer = dir / L"RinCast Streamer.exe";
+    if (sameUser && fs::exists(streamer)) RunAndWait(streamer.wstring(), L"--restore-audio-defaults", false);
+
+    p.step(L"Removing the drivers");
+    if (const fs::path audio = dir / L"rincast-audio-setup.exe"; fs::exists(audio)) RunAndWait(audio.wstring(), L"remove", true);
+    if (fs::exists(dir / L"audio" / L"RinCastTest.cer")) RemoveTestCertificate();
+    // vrpathreg writes to the profile of the account it runs as; another desktop user's SteamVR
+    // keeps an entry for a folder that is gone, which it ignores.
+    const std::wstring steam = RegString(HKEY_USERS, hive + L"Software\\Valve\\Steam", L"SteamPath");
+    if (sameUser && !steam.empty()) {
+        const fs::path vrpathreg = fs::path(steam) / L"steamapps/common/SteamVR/bin/win64/vrpathreg.exe";
+        if (fs::exists(vrpathreg))
+            RunAndWait(vrpathreg.wstring(), L"removedriver \"" + (dir / L"driver" / L"rincast").wstring() + L"\"", true);
+    }
+    // The OpenXR runtime of local builds; the active one goes back to SteamVR if it was ours.
+    const std::wstring manifest = (dir / L"openxr" / L"rincast-openxr.json").wstring();
+    const wchar_t* xrKey = L"SOFTWARE\\Khronos\\OpenXR\\1";
+    RegDeleteKeyValueW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Khronos\\OpenXR\\1\\AvailableRuntimes", manifest.c_str());
+    if (_wcsicmp(RegString(HKEY_LOCAL_MACHINE, xrKey, L"ActiveRuntime").c_str(), manifest.c_str()) == 0) {
+        const fs::path steamXr = steam.empty() ? fs::path() : fs::path(steam) / L"steamapps/common/SteamVR/steamxr_win64.json";
+        if (!steam.empty() && fs::exists(steamXr)) {
+            const std::wstring v = fs::path(steamXr).make_preferred().wstring();
+            RegSetKeyValueW(HKEY_LOCAL_MACHINE, xrKey, L"ActiveRuntime", REG_SZ, v.c_str(), DWORD((v.size() + 1) * sizeof(wchar_t)));
+        } else {
+            RegDeleteKeyValueW(HKEY_LOCAL_MACHINE, xrKey, L"ActiveRuntime");
+        }
+    }
+
+    p.step(L"Removing firewall rules and shortcuts");
+    RemoveFirewallRules();
+    RegDeleteKeyValueW(HKEY_USERS, (hive + L"Software\\Microsoft\\Windows\\CurrentVersion\\Run").c_str(), L"RinCast Streamer");
+    wchar_t programs[MAX_PATH];
+    if (SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_COMMON_PROGRAMS, nullptr, 0, programs)))
+        DeleteFileW((fs::path(programs) / L"RinCast Streamer.lnk").c_str());
+    RegDeleteTreeW(HKEY_LOCAL_MACHINE, kUninstallKey);
+    std::error_code ec;
+    if (!o.keepSettings) {
+        std::wstring local = RegString(HKEY_USERS, hive + L"Volatile Environment", L"LOCALAPPDATA");
+        if (local.empty()) {
+            const std::wstring profile =
+                RegString(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\ProfileList\\" + userSid, L"ProfileImagePath");
+            if (!profile.empty()) local = (fs::path(profile) / L"AppData" / L"Local").wstring();
+        }
+        if (!local.empty()) fs::remove_all(fs::path(local) / L"RinCast", ec);
+    }
+
+    // The files. The installer leaves a marker; a custom folder without it may hold someone
+    // else's files, so it stays.
+    p.step(L"Removing files");
+    wchar_t pf[MAX_PATH] = {};
+    SHGetFolderPathW(nullptr, CSIDL_PROGRAM_FILES, nullptr, 0, pf);
+    const bool driveRoot = dir == dir.root_path() || !dir.has_relative_path();
+    const bool isDefault = _wcsicmp(dir.wstring().c_str(), (fs::path(pf) / L"RinCast").wstring().c_str()) == 0;
+    if (driveRoot || !(isDefault || fs::exists(dir / L".rincast-install"))) {
+        p.warning(o.dir + L" was kept because the installer didn't create it. Delete it yourself if you don't need it.");
+        return 0;
+    }
+    fs::remove_all(dir, ec);
+    if (fs::exists(dir)) p.warning(L"Some files in " + o.dir + L" were in use. Delete the folder after restarting Windows.");
+    return 0;
+}
+#endif  // RC_UNINSTALLER
+
+// What this program does: install, or for the uninstaller, remove.
+int Work(const Options& o, const Progress& p, std::wstring& error, std::wstring& log) {
+#ifdef RC_UNINSTALLER
+    return Uninstall(o, p, error, log);
+#else
+    return Install(o, p, error, log);
+#endif
 }
 
 // ---- the window ---------------------------------------------------------------------------
@@ -566,15 +789,14 @@ void StartWork() {
     InvalidateRect(g.hwnd, nullptr, FALSE);
     HWND hwnd = g.hwnd;
     const Options o = g.options;
-    const Mode mode = g.mode;
-    g.worker = std::thread([hwnd, o, mode] {
+    g.worker = std::thread([hwnd, o] {
         CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
         Progress p;
         p.step = [hwnd](const std::wstring& s) { PostMessageW(hwnd, WM_STEP, 0, LPARAM(new std::wstring(s))); };
         p.warning = [hwnd](const std::wstring& s) { PostMessageW(hwnd, WM_WARN, 0, LPARAM(new std::wstring(s))); };
         auto* error = new std::wstring;
         auto* log = new std::wstring;
-        const int code = mode == Mode::Install ? Install(o, p, *error, *log) : Uninstall(o, p, *error, *log);
+        const int code = Work(o, p, *error, *log);
         PostMessageW(hwnd, WM_FINISHED, WPARAM(code), LPARAM(new std::pair<std::wstring, std::wstring>(*error, *log)));
         delete error;
         delete log;
@@ -742,6 +964,7 @@ bool Render(const std::wstring& page, const fs::path& out) {
     return bool(f);
 }
 
+#ifndef RC_UNINSTALLER
 // Runs this program again, elevated, with the same arguments.
 int Elevate(const std::wstring& args) {
     SHELLEXECUTEINFOW sei{sizeof(sei)};
@@ -758,6 +981,7 @@ int Elevate(const std::wstring& args) {
     CloseHandle(sei.hProcess);
     return int(code);
 }
+#endif
 
 }  // namespace
 
@@ -772,15 +996,20 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
         return it != args.end() && it + 1 != args.end() ? *(it + 1) : std::wstring();
     };
 
-    if (args.size() == 3 && args[0] == L"--pack") return Pack(args[1], args[2]) ? 0 : 1;
-    if (args.size() == 2 && args[0] == L"--extract") return HasPayload() && Extract(args[1]) ? 0 : 1;
     if (args.size() == 3 && args[0] == L"--render") return Render(args[1], args[2]) ? 0 : 1;
 
     const bool quiet = has(L"--quiet");
-    const fs::path self = SelfPath();
-    g.mode = has(L"--uninstall") || (!HasPayload() && self.filename().wstring().rfind(L"Uninstall", 0) == 0) ? Mode::Uninstall
-                                                                                                            : Mode::Install;
-    if (g.mode == Mode::Install && !HasPayload()) {
+    wchar_t pf[MAX_PATH];
+    SHGetFolderPathW(nullptr, CSIDL_PROGRAM_FILES, nullptr, 0, pf);
+    const std::wstring installedAt = RegString(L"InstallLocation");
+    g.options.dir = !installedAt.empty() ? installedAt : (fs::path(pf) / L"RinCast").wstring();
+    if (!value(L"--dir").empty()) g.options.dir = value(L"--dir");
+
+#ifndef RC_UNINSTALLER
+    if (args.size() == 3 && args[0] == L"--pack") return Pack(args[1], args[2]) ? 0 : 1;
+    if (args.size() == 2 && args[0] == L"--extract") return HasPayload() && Extract(args[1]) ? 0 : 1;
+    g.mode = Mode::Install;
+    if (!HasPayload()) {
         MessageBoxW(nullptr, L"This is RinCast's setup program without RinCast in it. Download RinCast-Setup.exe again.",
                     L"RinCast Setup", MB_ICONERROR);
         return 1;
@@ -790,50 +1019,44 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
         for (const auto& a : args) joined += L"\"" + a + L"\" ";
         return Elevate(joined);
     }
-
     g.installedVersion = RegString(L"DisplayVersion");
-    const std::wstring installedAt = RegString(L"InstallLocation");
-    g.updating = g.mode == Mode::Install && !installedAt.empty();
-    wchar_t pf[MAX_PATH];
-    SHGetFolderPathW(nullptr, CSIDL_PROGRAM_FILES, nullptr, 0, pf);
-    g.options.dir = !installedAt.empty() ? installedAt : (fs::path(pf) / L"RinCast").wstring();
-    if (!value(L"--dir").empty()) g.options.dir = value(L"--dir");
+    g.updating = !installedAt.empty();
     g.options.allowPublic = has(L"--allow-public");
+#else
+    // Its manifest asks for administrator rights.
+    g.mode = Mode::Uninstall;
     g.options.keepSettings = has(L"--keep-settings");
-
-    if (g.mode == Mode::Uninstall) {
-        // The uninstaller lives in the folder it removes: run from a copy outside it.
-        if (!has(L"--from-temp")) {
-            wchar_t temp[MAX_PATH];
-            GetTempPathW(MAX_PATH, temp);
-            const fs::path copy = fs::path(temp) / L"Uninstall RinCast.exe";
-            std::error_code ec;
-            fs::copy_file(self, copy, fs::copy_options::overwrite_existing, ec);
-            if (!ec) {
-                std::wstring cmd = L"\"" + copy.wstring() + L"\" --uninstall --from-temp --dir \"" + g.options.dir + L"\"";
-                if (quiet) cmd += L" --quiet";
-                if (g.options.keepSettings) cmd += L" --keep-settings";
-                STARTUPINFOW si{sizeof(si)};
-                PROCESS_INFORMATION pi{};
-                if (CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) {
-                    WaitForSingleObject(pi.hProcess, quiet ? INFINITE : 0);
-                    DWORD code = 0;
-                    GetExitCodeProcess(pi.hProcess, &code);
-                    CloseHandle(pi.hProcess);
-                    CloseHandle(pi.hThread);
-                    return quiet ? int(code) : 0;
-                }
+    // It lives in the folder it removes, so it runs from a copy in the temp folder, which
+    // Windows' temp cleanup takes later.
+    if (!has(L"--from-temp")) {
+        wchar_t temp[MAX_PATH];
+        GetTempPathW(MAX_PATH, temp);
+        const fs::path copy = fs::path(temp) / L"Uninstall RinCast.exe";
+        std::error_code ec;
+        fs::copy_file(SelfPath(), copy, fs::copy_options::overwrite_existing, ec);
+        if (!ec) {
+            std::wstring cmd = L"\"" + copy.wstring() + L"\" --from-temp --dir \"" + g.options.dir + L"\"";
+            if (quiet) cmd += L" --quiet";
+            if (g.options.keepSettings) cmd += L" --keep-settings";
+            STARTUPINFOW si{sizeof(si)};
+            PROCESS_INFORMATION pi{};
+            if (CreateProcessW(copy.c_str(), cmd.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) {
+                WaitForSingleObject(pi.hProcess, quiet ? INFINITE : 0);
+                DWORD code = 0;
+                GetExitCodeProcess(pi.hProcess, &code);
+                CloseHandle(pi.hProcess);
+                CloseHandle(pi.hThread);
+                return quiet ? int(code) : 0;
             }
-        } else {
-            MoveFileExW(self.c_str(), nullptr, MOVEFILE_DELAY_UNTIL_REBOOT);  // the copy goes on the next restart
         }
     }
+#endif
 
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     if (quiet) {
         Progress p{[](const std::wstring&) {}, [](const std::wstring&) {}};
         std::wstring error, log;
-        return g.mode == Mode::Install ? Install(g.options, p, error, log) : Uninstall(g.options, p, error, log);
+        return Work(g.options, p, error, log);
     }
     return RunWindow(inst);
 }
